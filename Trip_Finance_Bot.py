@@ -1,27 +1,77 @@
 import os
+import re
+import sys
+import json
+import logging
 from telegram import Update
 from telegram.ext import (
     Application, 
     CommandHandler, 
     ConversationHandler,
-    MessageHandler, 
-    filters, 
+    MessageHandler,
+    TypeHandler,
+    ApplicationHandlerStop,
+    filters,
     ContextTypes)
 import gspread
 from dotenv import load_dotenv
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
-#To retrieve telegram and excel api key from .env
-load_dotenv()
-Telegram_API_Key = os.getenv('Telegram_API_Key')
-Excel_link = os.getenv('Excel_link')
-gc = gspread.service_account(filename=
-                             "###")
-sh = gc.open("###").sheet1
+#Log to the console (on the server, journalctl shows it). httpx logs each poll, so show only its warnings.
+logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+#Settings:
+#All settings come from the .env file next to this script. See .env.example for each value.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+
+#Stop the bot with a clear message if a necessary value is missing
+REQUIRED_SETTINGS = ["Telegram_API_Key", "Excel_link", "Google_Key_File"]
+missing = [name for name in REQUIRED_SETTINGS if not os.getenv(name, "").strip()]
+if missing:
+    sys.exit("Error: these values are missing in .env: " + ", ".join(missing) + ". See .env.example.")
+
+Telegram_API_Key = os.getenv('Telegram_API_Key').strip()
+Excel_link = os.getenv('Excel_link').strip()                                    #link to the googlesheet. The bot also opens the sheet with it.
+Worksheet_Name = os.getenv('Worksheet_Name', '').strip()                        #optional, the name of the tab. Empty: the first tab.
+
+#Path of the Google service account key file. A relative path starts from the folder of this script.
+Google_Key_File = os.path.join(BASE_DIR, os.getenv('Google_Key_File').strip())
+if not os.path.isfile(Google_Key_File):
+    sys.exit("Error: Google_Key_File " + Google_Key_File + " does not exist.")
+
+#User IDs and group IDs that can use the bot, from .env. Example: Allowed_IDs=123456789,-1001234567890
+#A user ID is a positive number. A group ID is a negative number.
+#If Allowed_IDs is empty, the bot ignores all users.
+try:
+    ALLOWED_IDS = {int(i) for i in os.getenv('Allowed_IDs', '').split(',') if i.strip()}
+except ValueError:
+    sys.exit("Error: Allowed_IDs in .env must be numbers with commas between them, for example 123456789,-1001234567890")
+
+
+#Google Sheet connection:
+gc = gspread.service_account(filename=Google_Key_File)
+try:
+    spreadsheet = gc.open_by_url(Excel_link)
+    sh = spreadsheet.worksheet(Worksheet_Name) if Worksheet_Name else spreadsheet.sheet1
+except gspread.exceptions.NoValidUrlKeyFound:
+    sys.exit("Error: Excel_link in .env is not a googlesheet link. Copy the link from the address bar of the sheet.")
+except (gspread.exceptions.SpreadsheetNotFound, PermissionError):
+    with open(Google_Key_File) as key_file:
+        client_email = json.load(key_file).get("client_email", "the client_email in the key file")
+    sys.exit("Error: the bot cannot open the googlesheet. Share the sheet with " + client_email + " as Editor.")
+except gspread.exceptions.WorksheetNotFound:
+    sys.exit("Error: the googlesheet has no tab with the name " + Worksheet_Name + " (Worksheet_Name in .env).")
 
 
 #states for telegram commands
-MENU, DEDUCT, DEPOSIT = range(3)
+MENU, DEDUCT, DEPOSIT, UNDO = range(4)
+
+#Rows 1 to 5 of the sheet are the header. Entries start from row 6.
+HEADER_ROWS = 5
 
 
 #Command Functions:
@@ -29,21 +79,23 @@ MENU, DEDUCT, DEPOSIT = range(3)
 #Deduct function, used to deduct money from excel (-)
 #gets receipt from user via telegram bot
 async def Deduct_function(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    message = update.message.text                                                           #receipt sent by user is kept as message
-    s_arr = Split_Message(message)                                                          #convert string into organised array
-    Update_Sheet(Convert_array(s_arr,"-"))
-    reply = Balance_function()                                                              #Send the balance after updating to excel sheet
-    await update.message.reply_text(reply)
-    return MENU                                                                             #return to menu
+    return await Receipt_function(update, -1, "/Deduct")
 
 #Deposit function, used to add money into excel (+), similar to Deduct function
 async def Deposit_function(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    message = update.message.text
-    s_arr = Split_Message(message)
-    Update_Sheet(Convert_array(s_arr,"+"))
-    reply = Balance_function()
+    return await Receipt_function(update, 1, "/Deposit")
+
+#Receipt function, used by Deduct_function and Deposit_function
+#sign is -1 for deduct and 1 for deposit
+async def Receipt_function(update: Update, sign, command) -> int:
+    row, error = Make_Row(update.message.text, sh.row_values(2), sign)          #match each name on the receipt to its column in row 2
+    if error:
+        await update.message.reply_text(error + "\n\nNothing is added. Correct the receipt and send " + command + " again.")
+        return MENU
+    Update_Sheet(row)
+    reply = Balance_function()                                                  #Send the balance after updating to excel sheet
     await update.message.reply_text(reply)
-    return MENU
+    return MENU                                                                 #return to menu
 
 #Balance function, to tell user the amount of money in excel
 def Balance_function():
@@ -62,44 +114,98 @@ def Balance_function():
 
 #Misc functions:
 
-#Convert_array function is used to convert the amount("$$$") from receipt to int and either "+" or "-"
-def Convert_array(array,sign):
-    n = len(array)
-    total = 0
-    if sign == "+":
-        j = 1
-    else:
-        j = -1
-
-    for i in range(2,n-1):                              #starts from 2 as the first 2 index of array is date and event
-        array[i] = int(array[i]) * j
-        total += array[i]
-
-    array[n-1] = total                                  #array[n-1] is the total amount
-
-    return array
+#Name_Key function makes a name easy to compare: no spaces and no upper case
+#"Person 1" and "person1" both become "person1"
+def Name_Key(name):
+    return "".join(name.split()).casefold()
 
 
-#Split_Message function is used to convert the receipt string from telebot to an organised array
-def Split_Message(message):
-    s_arr = message.split("\n")                                                 #Split string into array with "new line" as delimiter
-    row_to_sheet= []
+#Make_Row function converts the receipt into a row for the sheet
+#Receipt: an optional event line, then one "Name : amount" line for each person, in any order
+#If the first line is a "Name : amount" line or the "total" line, the receipt has no event and the event cell stays empty
+#Each amount goes to the column of that name in row 2. A person who is not on the receipt gets 0.
+#The "total" line is not necessary. The bot ignores it and calculates the total.
+#Returns (row, None) if the receipt is correct, or (None, error message) if not
+def Make_Row(message, names_row, sign):
+    names = names_row[2:-1]                                                     #row 2 is: "Names:", "", person 1 ... person x, "Total"
+    columns = {}
+    for i, name in enumerate(names):
+        if Name_Key(name) in columns:
+            return None, 'The name "' + name + '" is in row 2 of the sheet two times.'
+        if Name_Key(name):
+            columns[Name_Key(name)] = i
+
+    lines = [line.strip() for line in message.splitlines() if line.strip()]     #ignore empty lines
+    if not lines:
+        return None, "The receipt is empty."
+
+    first_key = Name_Key(lines[0].rsplit(":", 1)[0]) if ":" in lines[0] else None
+    if first_key in columns or first_key == "total":                            #first line is a person line: no event
+        event = ""
+        person_lines = lines
+    else:                                                                       #first line is the event
+        event = lines[0]
+        person_lines = lines[1:]
+
+    amounts = [Decimal(0)] * len(names)
+    found = set()
+    for line in person_lines:
+        if ":" not in line:
+            return None, 'The line "' + line + '" has no ":". Write each line as Name : amount.'
+        name, amount = line.rsplit(":", 1)
+        name, amount = name.strip(), amount.strip()
+        key = Name_Key(name)
+        if key == "total":
+            continue
+        if key not in columns:
+            return None, '"' + name + '" is not a name in the sheet. The names are: ' + ", ".join(names)
+        if key in found:
+            return None, '"' + name + '" is on the receipt two times.'
+        value = Parse_Amount(amount)
+        if value is None:
+            return None, 'The amount for ' + name + ' is "' + amount + '". Write a number with not more than 2 decimal places, for example 12 or 12.50.'
+        found.add(key)
+        amounts[columns[key]] = value * sign
+
+    if not found:
+        return None, "The receipt has no Name : amount lines."
+
     date = datetime.today().strftime('%d/%m/%Y')
+    total = sum(amounts)                                                        #Decimal sum is exact: 0.10 + 0.20 = 0.30
+    return [date, event] + [To_Number(a) for a in amounts] + [To_Number(total)], None
 
-    row_to_sheet.append(date)                                                   #sets date and Title of receipt to 1st and 2nd index of array
-    row_to_sheet.append(s_arr[0])
 
-    for i in range(1,len(s_arr)-2):                                             #Receipt comes in the form of Person 1 : $$$
-        row_to_sheet.append(s_arr[i].split(" : ", 1)[1])                        #Remove person 1 from string and store $$$ into array in order of person 1 to x
+#Parse_Amount function converts the amount text into a Decimal
+#Returns None if the text is not a number or has more than 2 decimal places
+#Decimal keeps money exact. A float can make 0.1 + 0.2 = 0.30000000000000004
+def Parse_Amount(text):
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        return None
+    if not value.is_finite() or value.as_tuple().exponent < -2:                 #stop "nan", "inf" and "12.345"
+        return None
+    return value
 
-    row_to_sheet.append(s_arr[-1].split(" : ",1)[1])                            #Last index of s_arr is the total amount, stores only the $$$
 
-    return row_to_sheet
+#To_Number function converts a Decimal into a number that the sheet accepts
+#Whole numbers stay int (12), other numbers become float (12.5)
+def To_Number(value):
+    if value == value.to_integral_value():
+        return int(value)
+    return float(value)
+
+#Appended_Row function gets the row number from the append_row response
+#updatedRange looks like "Sheet1!A7:I7" or "'Sheet 1'!A7:I7"
+def Appended_Row(response):
+    updated_range = response["updates"]["updatedRange"]
+    first_cell = updated_range.rsplit("!", 1)[-1].split(":")[0]                 #"A7"
+    return int(re.sub(r"[^0-9]", "", first_cell))                               #7
 
 #Update_Sheet function is used to update the excel via adding new rows with values from sorted array.
 def Update_Sheet(update_array):
-    sh.append_row(update_array)                                                 #Append to the lowest row, signifying latest event
-    last_row = sh.row_count
+    response = sh.append_row(update_array)                                      #Append to the lowest row, signifying latest event
+    last_row = Appended_Row(response)                                           #Row that append_row wrote to (row_count is the grid size, not the last row with data)
     pre_row = last_row - 1
 
     #Check if date is different from last entry, change cell colour if different
@@ -119,6 +225,28 @@ def Update_Sheet(update_array):
     }})
 
 
+#Last_Entry_Row function gets the row number of the last entry
+#Each entry has a date in column A, so the last row with a value in column A is the last entry
+#Returns 0 if the sheet has no entries
+def Last_Entry_Row():
+    last_row = len(sh.col_values(1))                                            #col_values stops at the last cell with a value
+    if last_row <= HEADER_ROWS:
+        return 0
+    return last_row
+
+
+#Access check:
+
+#Block_Others function runs before all other handlers
+#It stops all updates that do not come from an allowed user or an allowed group
+async def Block_Others(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    user = update.effective_user
+    if (chat and chat.id in ALLOWED_IDS) or (user and user.id in ALLOWED_IDS):
+        return                                                                  #allowed, continue to the other handlers
+    raise ApplicationHandlerStop                                                #not allowed, ignore the update
+
+
 #Commands:
 
 #Start command, when user enters "/start", bot will send the menu message
@@ -129,6 +257,7 @@ async def Start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
                     "/Deposit - Deposit to wallet\n\n"
                     "/Balance - Check wallet balance\n\n"
                     "/Excel - Open Excel\n\n"
+                    "/Undo - Delete the last entry\n\n"
                     "/End - End session")
     return MENU                                                                 #return back to menu state
 
@@ -153,6 +282,49 @@ async def Excel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await update.message.reply_text(Excel_link)
     return MENU                                                                 #return to MENU state             
 
+#Undo command, when user enters /Undo, bot will show the last entry and ask for confirmation
+async def Undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    row = Last_Entry_Row()
+    if row == 0:
+        await update.message.reply_text("There is no entry to delete")
+        return MENU
+
+    values = sh.row_values(row)
+    context.user_data["undo_row"] = row                                         #keep the row and its values to check them again before the delete
+    context.user_data["undo_values"] = values
+    await update.message.reply_text(
+                    "Delete this entry?\n"
+                    + " | ".join(values) + "\n\n"
+                    "/Yes - Delete\n"
+                    "/No - Keep")
+    return UNDO                                                                 #wait for /Yes or /No
+
+#Yes command, deletes the entry that /Undo showed
+async def Undo_Yes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    row = context.user_data.pop("undo_row", 0)
+    values = context.user_data.pop("undo_values", None)
+
+    #Another user can add an entry after /Undo. Delete only if the last entry did not change.
+    if row == 0 or Last_Entry_Row() != row or sh.row_values(row) != values:
+        await update.message.reply_text("The sheet changed. Nothing is deleted. Send /Undo again.")
+        return MENU
+
+    sh.delete_rows(row)
+    await update.message.reply_text("Entry deleted\n\n" + Balance_function())
+    return MENU
+
+#No command, keeps the entry
+async def Undo_No(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.pop("undo_row", None)
+    context.user_data.pop("undo_values", None)
+    await update.message.reply_text("Nothing is deleted")
+    return MENU
+
+#In UNDO state, any other message gets this reply
+async def Undo_Other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.message.reply_text("Send /Yes to delete or /No to keep")
+    return UNDO
+
 #End command, when user enters/ End, bot will reply end
 async def End(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await update.message.reply_text("End")
@@ -166,13 +338,19 @@ def main():
         entry_points=[CommandHandler("start",Start)],                           #telegrambot starts with /start
         states={
             MENU: [CommandHandler("start", Start),CommandHandler("Deduct", Deduct), CommandHandler("Deposit", Deposit),     #MENU state, determine which command user input
-                   CommandHandler("Balance", Balance),CommandHandler("Excel", Excel),CommandHandler("End", End)],           #User send to appropriate state via CommandHandler
+                   CommandHandler("Balance", Balance),CommandHandler("Excel", Excel),CommandHandler("Undo", Undo),
+                   CommandHandler("End", End)],                                                                             #User send to appropriate state via CommandHandler
             DEDUCT: [MessageHandler(filters.TEXT,Deduct_function)],                                                         #DEDUCT state, retrieve user's receipt and send to Deduct_function
             DEPOSIT: [MessageHandler(filters.TEXT,Deposit_function)],                                                       #DEPOSIT function, similar to DEDUCT state
+            UNDO: [CommandHandler("Yes", Undo_Yes), CommandHandler("No", Undo_No),                                          #UNDO state, wait for confirmation before the delete
+                   MessageHandler(filters.TEXT & ~filters.Regex(r"(?i)^/end\b"), Undo_Other)],
         },
         fallbacks=[CommandHandler("End",End)]                                                                               #END state, quits ConversationHandler
     )
 
+    if not ALLOWED_IDS:
+        logging.warning("Allowed_IDs is empty in .env, so the bot ignores all users")
+    app.add_handler(TypeHandler(Update, Block_Others), group=-1)                 #access check runs before conv_handler (group 0)
     app.add_handler(conv_handler)
 
     app.run_polling()                                                           #Polling of telegram bot

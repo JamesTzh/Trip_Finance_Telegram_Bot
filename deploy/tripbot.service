@@ -1,0 +1,22 @@
+# systemd service for the Trip Finance bot on an Amazon Lightsail Ubuntu instance.
+# The default Lightsail Ubuntu user is "ubuntu". If you use a different user or folder, change User and the paths.
+# Install:  sudo cp deploy/tripbot.service /etc/systemd/system/
+#           sudo systemctl daemon-reload && sudo systemctl enable --now tripbot
+# Log:      journalctl -u tripbot -f
+
+[Unit]
+Description=Trip Finance Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/tripbot
+ExecStart=/home/ubuntu/tripbot/venv/bin/python Trip_Finance_Bot.py
+Restart=always
+RestartSec=10
+# Show the Python output in journalctl at once
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
