@@ -65,7 +65,7 @@ The bot reads all its settings from a `.env` file next to `Trip_Finance_Bot.py`.
 | `Telegram_API_Key` | Yes | Bot token from BotFather (`/mybots` > your bot > API Token). |
 | `Excel_link` | Yes | Link to the googlesheet. The bot opens the sheet with this link, and `/Excel` sends it. |
 | `Google_Key_File` | Yes | Path of the service account key file. A relative path starts from the folder of `Trip_Finance_Bot.py`. |
-| `Worksheet_Name` | No | Name of the tab in the googlesheet. If empty, the bot uses the first tab. |
+| `Worksheet_Name` | No | Name of the default tab in the googlesheet. A user who did not choose a tab with `/Sheet` uses this tab. If empty, the bot uses the first tab. |
 | `Allowed_IDs` | No | User IDs and group IDs that can use the bot, with commas between them. A user ID is a positive number. A group ID is a negative number. If empty, nobody can use the bot. |
 
 If a necessary value is missing or not correct, the bot stops at start and shows the problem.
@@ -95,10 +95,12 @@ Run the bot in only one place at a time. If two copies use the same token, Teleg
     Sends a receipt to telegram bot and it will add the amount from each person's column in googlesheet
 * /Balance:
     Bot will send the balance of each person from googlesheet
+* /Sheet:
+    Bot shows a button for each tab of the googlesheet. Press a button to use that tab. Each tab is one currency (see [Currencies](#currencies)). You can also send `/Sheet EUR` to choose the tab EUR at once.
 * /Excel:
-    Bot sends the googlesheet link
+    Bot sends the googlesheet link. The link opens your tab.
 * /Undo:
-    Bot shows the last entry in googlesheet and asks for confirmation. Send /Yes to delete the row or /No to keep it. If another user adds an entry before you send /Yes, the bot deletes nothing. To remove an older entry, delete its row in googlesheet.
+    Bot shows the last entry in your tab and asks for confirmation. Send /Yes to delete the row or /No to keep it. If another user adds an entry before you send /Yes, the bot deletes nothing. To remove an older entry, delete its row in googlesheet.
 * /End:
     Ends session
 
@@ -119,6 +121,18 @@ Run the bot in only one place at a time. If two copies use the same token, Teleg
 
   New receipt will be added onto a new row from row 6 onwards.
 ![alt text][Googlesheet]
+
+### Currencies
+
+Use one tab of the googlesheet for each currency, for example a tab `SGD` and a tab `EUR`. To make a new currency, copy the template tab (right-click the tab > Duplicate) and give it the name of the currency.
+
+* Each user chooses their own tab with `/Sheet`. If you choose `EUR`, the tab of the other users does not change.
+* A user who did not choose a tab uses the default tab (`Worksheet_Name` in `.env`, or the first tab).
+* `/Deduct` and `/Deposit` name the tab in the question, for example "Please send the receipt for EUR". The receipt goes to that tab.
+* `/Balance` shows the balance of your tab only.
+* The bot accepts only tabs with the template layout: names in row 2 from column C, and `Total` in the last cell of row 2. Other tabs, for example a summary tab, can be in the googlesheet, but you cannot choose them.
+* The bot keeps your choice until it restarts. After a restart, every user is on the default tab again.
+* If somebody deletes your tab, the bot does not go back to the default tab. It asks you to send `/Sheet`.
 
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>

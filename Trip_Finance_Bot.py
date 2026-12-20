@@ -3,10 +3,11 @@ import re
 import sys
 import json
 import logging
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
-    Application, 
-    CommandHandler, 
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
     ConversationHandler,
     MessageHandler,
     TypeHandler,
@@ -36,7 +37,7 @@ if missing:
 
 Telegram_API_Key = os.getenv('Telegram_API_Key').strip()
 Excel_link = os.getenv('Excel_link').strip()                                    #link to the googlesheet. The bot also opens the sheet with it.
-Worksheet_Name = os.getenv('Worksheet_Name', '').strip()                        #optional, the name of the tab. Empty: the first tab.
+Worksheet_Name = os.getenv('Worksheet_Name', '').strip()                        #optional, the name of the default tab. Empty: the first tab.
 
 #Path of the Google service account key file. A relative path starts from the folder of this script.
 Google_Key_File = os.path.join(BASE_DIR, os.getenv('Google_Key_File').strip())
@@ -56,7 +57,7 @@ except ValueError:
 gc = gspread.service_account(filename=Google_Key_File)
 try:
     spreadsheet = gc.open_by_url(Excel_link)
-    sh = spreadsheet.worksheet(Worksheet_Name) if Worksheet_Name else spreadsheet.sheet1
+    default_sheet = spreadsheet.worksheet(Worksheet_Name) if Worksheet_Name else spreadsheet.sheet1
 except gspread.exceptions.NoValidUrlKeyFound:
     sys.exit("Error: Excel_link in .env is not a googlesheet link. Copy the link from the address bar of the sheet.")
 except (gspread.exceptions.SpreadsheetNotFound, PermissionError):
@@ -65,6 +66,13 @@ except (gspread.exceptions.SpreadsheetNotFound, PermissionError):
     sys.exit("Error: the bot cannot open the googlesheet. Share the sheet with " + client_email + " as Editor.")
 except gspread.exceptions.WorksheetNotFound:
     sys.exit("Error: the googlesheet has no tab with the name " + Worksheet_Name + " (Worksheet_Name in .env).")
+
+#Each tab of the googlesheet is one currency, for example a tab "SGD" and a tab "EUR".
+#Each user chooses a tab with /Sheet. A user who did not choose a tab uses the default tab.
+#The bot keeps the ID of the tab, not the name, so a tab can get a new name.
+DEFAULT_SHEET_ID = default_sheet.id
+
+NO_SHEET = "Your tab is not in the googlesheet any more. Send /Sheet to choose a tab."
 
 
 #states for telegram commands
@@ -79,31 +87,36 @@ HEADER_ROWS = 5
 #Deduct function, used to deduct money from excel (-)
 #gets receipt from user via telegram bot
 async def Deduct_function(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    return await Receipt_function(update, -1, "/Deduct")
+    return await Receipt_function(update, context, -1, "/Deduct")
 
 #Deposit function, used to add money into excel (+), similar to Deduct function
 async def Deposit_function(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    return await Receipt_function(update, 1, "/Deposit")
+    return await Receipt_function(update, context, 1, "/Deposit")
 
 #Receipt function, used by Deduct_function and Deposit_function
 #sign is -1 for deduct and 1 for deposit
-async def Receipt_function(update: Update, sign, command) -> int:
-    row, error = Make_Row(update.message.text, sh.row_values(2), sign)          #match each name on the receipt to its column in row 2
+#The receipt goes to the tab that /Deduct or /Deposit named, even if the user chose another tab after that
+async def Receipt_function(update: Update, context, sign, command) -> int:
+    sheet = Sheet_By_ID(context.user_data.pop("receipt_sheet_id", None))
+    if sheet is None:
+        await update.message.reply_text(NO_SHEET + "\n\nNothing is added.")
+        return MENU
+    row, error = Make_Row(update.message.text, sheet.row_values(2), sign)       #match each name on the receipt to its column in row 2
     if error:
         await update.message.reply_text(error + "\n\nNothing is added. Correct the receipt and send " + command + " again.")
         return MENU
-    Update_Sheet(row)
-    reply = Balance_function()                                                  #Send the balance after updating to excel sheet
+    Update_Sheet(sheet, row)
+    reply = Balance_function(sheet)                                             #Send the balance after updating to excel sheet
     await update.message.reply_text(reply)
     return MENU                                                                 #return to menu
 
-#Balance function, to tell user the amount of money in excel
-def Balance_function():
-    names_row = sh.row_values(2)                                                            #retrieve the values from rows 2 and 3 of excel
-    values_row = sh.row_values(3)
+#Balance function, to tell user the amount of money in a tab of excel
+def Balance_function(sheet):
+    names_row = sheet.row_values(2)                                                         #retrieve the values from rows 2 and 3 of excel
+    values_row = sheet.row_values(3)
 
-    reply_string = "Balance\n"                                                              #Reply string will look like:
-    n = len(values_row)                                                                     #Balance
+    reply_string = "Balance (" + sheet.title + ")\n"                                        #Reply string will look like:
+    n = len(values_row)                                                                     #Balance (SGD)
     for i in range(2,n-1):                                                                  #Person 1 : "Amount"
         reply_string = reply_string + names_row[i] + " : " + values_row[i] + "\n"           #Person x : "Amount"
                                                                                             #
@@ -203,21 +216,21 @@ def Appended_Row(response):
     return int(re.sub(r"[^0-9]", "", first_cell))                               #7
 
 #Update_Sheet function is used to update the excel via adding new rows with values from sorted array.
-def Update_Sheet(update_array):
-    response = sh.append_row(update_array)                                      #Append to the lowest row, signifying latest event
+def Update_Sheet(sheet, update_array):
+    response = sheet.append_row(update_array)                                   #Append to the lowest row, signifying latest event
     last_row = Appended_Row(response)                                           #Row that append_row wrote to (row_count is the grid size, not the last row with data)
     pre_row = last_row - 1
 
     #Check if date is different from last entry, change cell colour if different
     #to easily differentiate days
-    if (sh.cell(last_row, 1).value) != (sh.cell(pre_row, 1).value):
-        sh.format('A'+ str(last_row),{"backgroundColor":{"red":0/255, "blue":255/255, "green":255/255}})
+    if (sheet.cell(last_row, 1).value) != (sheet.cell(pre_row, 1).value):
+        sheet.format('A'+ str(last_row),{"backgroundColor":{"red":0/255, "blue":255/255, "green":255/255}})
     else:
-        sh.format('A'+ str(last_row),{"backgroundColor":{"red":255/255, "blue":255/255, "green":255/255}})
+        sheet.format('A'+ str(last_row),{"backgroundColor":{"red":255/255, "blue":255/255, "green":255/255}})
 
 
     #To add borders to newly appended cell in excel
-    sh.format(str(last_row),{"borders":{
+    sheet.format(str(last_row),{"borders":{
         "top": {"style" : "SOLID"},
         "bottom": {"style" : "SOLID"},
         "left": {"style" : "SOLID"},
@@ -228,11 +241,52 @@ def Update_Sheet(update_array):
 #Last_Entry_Row function gets the row number of the last entry
 #Each entry has a date in column A, so the last row with a value in column A is the last entry
 #Returns 0 if the sheet has no entries
-def Last_Entry_Row():
-    last_row = len(sh.col_values(1))                                            #col_values stops at the last cell with a value
+def Last_Entry_Row(sheet):
+    last_row = len(sheet.col_values(1))                                         #col_values stops at the last cell with a value
     if last_row <= HEADER_ROWS:
         return 0
     return last_row
+
+
+#Sheet (tab) functions:
+
+#Sheet_By_ID function gets a tab of the googlesheet from its ID
+#Returns None if the googlesheet has no tab with this ID (for example, somebody deleted the tab)
+def Sheet_By_ID(sheet_id):
+    if sheet_id is None:
+        return None
+    try:
+        return spreadsheet.get_worksheet_by_id(sheet_id)
+    except gspread.exceptions.WorksheetNotFound:
+        return None
+
+#Current_Sheet function gets the tab that the user chose with /Sheet
+#A user who did not choose a tab gets the default tab (Worksheet_Name in .env)
+#If the chosen tab was deleted, it returns None. The bot does not go back to the default tab,
+#because then a receipt could go to the wrong currency without the user knowing.
+def Current_Sheet(context):
+    return Sheet_By_ID(context.user_data.get("sheet_id", DEFAULT_SHEET_ID))
+
+#Sheet_Layout_Error function checks that a tab has the template layout
+#Row 2 must be: "Names:", "", person 1 ... person x, "Total"
+#This stops a user from choosing a tab that is not a wallet, for example a summary tab
+#Returns None if the layout is correct, or an error message if not
+def Sheet_Layout_Error(sheet):
+    names_row = sheet.row_values(2)
+    if len(names_row) < 4 or Name_Key(names_row[-1]) != "total":
+        return ('The tab "' + sheet.title + '" is not a wallet tab. Row 2 must have the names from column C, '
+                'and the last cell must be "Total". Copy the template tab to make a new currency.')
+    return None
+
+#Select_Sheet function makes a tab the sheet of the user, after it checks the layout
+#Returns the reply for the user: the new tab and its balance, or the error
+def Select_Sheet(update: Update, context, sheet):
+    error = Sheet_Layout_Error(sheet)
+    if error:
+        return error + "\n\nYour tab did not change."
+    context.user_data["sheet_id"] = sheet.id
+    name = update.effective_user.first_name if update.effective_user else "you"
+    return "Tab for " + name + ": " + sheet.title + "\n\n" + Balance_function(sheet)
 
 
 #Access check:
@@ -251,11 +305,14 @@ async def Block_Others(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 #Start command, when user enters "/start", bot will send the menu message
 async def Start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    sheet = Current_Sheet(context)
     await update.message.reply_text(
+                    "Tab: " + (sheet.title if sheet else "none, send /Sheet") + "\n\n"
                     "Menu:\n"
                     "/Deduct - Deduct from wallet\n\n"
                     "/Deposit - Deposit to wallet\n\n"
                     "/Balance - Check wallet balance\n\n"
+                    "/Sheet - Choose the tab (currency)\n\n"
                     "/Excel - Open Excel\n\n"
                     "/Undo - Delete the last entry\n\n"
                     "/End - End session")
@@ -263,37 +320,89 @@ async def Start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 #Deduct command, when user enters /Deduct, bot will ask for receipt
 async def Deduct(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    await update.message.reply_text("Please send the receipt")
-    return DEDUCT                                                               #receive receipt from user and go to DEDUCT state
+    return await Ask_Receipt(update, context, DEDUCT)                           #receive receipt from user and go to DEDUCT state
 
 #Deposit command, when user enters /Deposit, bot will ask for receipt
 async def Deposit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    await update.message.reply_text("Please send the receipt")
-    return DEPOSIT                                                              #receive receipt and go to DEPOSIT state
+    return await Ask_Receipt(update, context, DEPOSIT)                          #receive receipt and go to DEPOSIT state
+
+#Ask_Receipt function, used by Deduct and Deposit
+#It names the tab in the question and keeps the tab, so that the receipt goes to that tab
+async def Ask_Receipt(update: Update, context, state) -> int:
+    sheet = Current_Sheet(context)
+    if sheet is None:
+        await update.message.reply_text(NO_SHEET)
+        return MENU
+    context.user_data["receipt_sheet_id"] = sheet.id
+    await update.message.reply_text("Please send the receipt for " + sheet.title)
+    return state
 
 #Balance command, when user enters /Balance, bot will run Balance_function
 async def Balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    reply = Balance_function()
+    sheet = Current_Sheet(context)
+    reply = Balance_function(sheet) if sheet else NO_SHEET
     await update.message.reply_text(str(reply))
     return MENU                                                                 #bot replies with balance of excel and return to MENU state
 
 #Excel command, when user enters /Excel, bot will reply with excel link
+#The link opens the tab of the user (#gid= is the ID of the tab)
 async def Excel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    await update.message.reply_text(Excel_link)
-    return MENU                                                                 #return to MENU state             
+    sheet = Current_Sheet(context)
+    await update.message.reply_text(spreadsheet.url + "/edit#gid=" + str(sheet.id) if sheet else Excel_link)
+    return MENU                                                                 #return to MENU state
+
+#Sheet command, when user enters /Sheet, bot will show a button for each tab of the googlesheet
+#The user who presses a button gets that tab. Each user has their own tab.
+#"/Sheet EUR" chooses the tab EUR at once, with no buttons
+async def Sheet(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    sheets = spreadsheet.worksheets()
+
+    if context.args:
+        name = " ".join(context.args).strip().casefold()
+        matches = [s for s in sheets if s.title.strip().casefold() == name]
+        if not matches:
+            await update.message.reply_text('There is no tab "' + " ".join(context.args) + '". The tabs are: '
+                                            + ", ".join(s.title for s in sheets))
+            return MENU
+        await update.message.reply_text(Select_Sheet(update, context, matches[0]))
+        return MENU
+
+    current_id = context.user_data.get("sheet_id", DEFAULT_SHEET_ID)
+    current = next((s.title for s in sheets if s.id == current_id), "none")
+    buttons = [[InlineKeyboardButton(("✅ " if s.id == current_id else "") + s.title,
+                                     callback_data="sheet:" + str(s.id))] for s in sheets]
+    await update.message.reply_text("Your tab: " + current + "\nChoose a tab:",
+                                    reply_markup=InlineKeyboardMarkup(buttons))
+    return MENU
+
+#Sheet_Button function, runs when a user presses a tab button from /Sheet
+#The tab ID is in the button data: "sheet:<ID>"
+async def Sheet_Button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    sheet = Sheet_By_ID(int(query.data.split(":", 1)[1]))
+    if sheet is None:
+        await query.answer("This tab is not in the googlesheet any more. Send /Sheet again.", show_alert=True)
+        return
+    await query.answer()
+    await query.edit_message_text(Select_Sheet(update, context, sheet))         #the reply replaces the buttons
 
 #Undo command, when user enters /Undo, bot will show the last entry and ask for confirmation
 async def Undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    row = Last_Entry_Row()
+    sheet = Current_Sheet(context)
+    if sheet is None:
+        await update.message.reply_text(NO_SHEET)
+        return MENU
+    row = Last_Entry_Row(sheet)
     if row == 0:
-        await update.message.reply_text("There is no entry to delete")
+        await update.message.reply_text("There is no entry to delete in " + sheet.title)
         return MENU
 
-    values = sh.row_values(row)
-    context.user_data["undo_row"] = row                                         #keep the row and its values to check them again before the delete
+    values = sheet.row_values(row)
+    context.user_data["undo_sheet_id"] = sheet.id                               #keep the tab, the row and its values to check them again before the delete
+    context.user_data["undo_row"] = row
     context.user_data["undo_values"] = values
     await update.message.reply_text(
-                    "Delete this entry?\n"
+                    "Delete this entry from " + sheet.title + "?\n"
                     + " | ".join(values) + "\n\n"
                     "/Yes - Delete\n"
                     "/No - Keep")
@@ -301,20 +410,22 @@ async def Undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 #Yes command, deletes the entry that /Undo showed
 async def Undo_Yes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    sheet = Sheet_By_ID(context.user_data.pop("undo_sheet_id", None))
     row = context.user_data.pop("undo_row", 0)
     values = context.user_data.pop("undo_values", None)
 
     #Another user can add an entry after /Undo. Delete only if the last entry did not change.
-    if row == 0 or Last_Entry_Row() != row or sh.row_values(row) != values:
+    if sheet is None or row == 0 or Last_Entry_Row(sheet) != row or sheet.row_values(row) != values:
         await update.message.reply_text("The sheet changed. Nothing is deleted. Send /Undo again.")
         return MENU
 
-    sh.delete_rows(row)
-    await update.message.reply_text("Entry deleted\n\n" + Balance_function())
+    sheet.delete_rows(row)
+    await update.message.reply_text("Entry deleted\n\n" + Balance_function(sheet))
     return MENU
 
 #No command, keeps the entry
 async def Undo_No(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.pop("undo_sheet_id", None)
     context.user_data.pop("undo_row", None)
     context.user_data.pop("undo_values", None)
     await update.message.reply_text("Nothing is deleted")
@@ -339,7 +450,7 @@ def main():
         states={
             MENU: [CommandHandler("start", Start),CommandHandler("Deduct", Deduct), CommandHandler("Deposit", Deposit),     #MENU state, determine which command user input
                    CommandHandler("Balance", Balance),CommandHandler("Excel", Excel),CommandHandler("Undo", Undo),
-                   CommandHandler("End", End)],                                                                             #User send to appropriate state via CommandHandler
+                   CommandHandler("Sheet", Sheet), CommandHandler("End", End)],                                                                           #User send to appropriate state via CommandHandler
             DEDUCT: [MessageHandler(filters.TEXT,Deduct_function)],                                                         #DEDUCT state, retrieve user's receipt and send to Deduct_function
             DEPOSIT: [MessageHandler(filters.TEXT,Deposit_function)],                                                       #DEPOSIT function, similar to DEDUCT state
             UNDO: [CommandHandler("Yes", Undo_Yes), CommandHandler("No", Undo_No),                                          #UNDO state, wait for confirmation before the delete
@@ -352,6 +463,7 @@ def main():
         logging.warning("Allowed_IDs is empty in .env, so the bot ignores all users")
     app.add_handler(TypeHandler(Update, Block_Others), group=-1)                 #access check runs before conv_handler (group 0)
     app.add_handler(conv_handler)
+    app.add_handler(CallbackQueryHandler(Sheet_Button, pattern=r"^sheet:-?\d+$"))  #tab buttons from /Sheet. Outside conv_handler, so a button works in every state
 
     app.run_polling()                                                           #Polling of telegram bot
 
