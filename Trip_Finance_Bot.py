@@ -134,8 +134,12 @@ def Name_Key(name):
 
 
 #Make_Row function converts the receipt into a row for the sheet
-#Receipt: an optional event line, then one "Name : amount" line for each person, in any order
-#If the first line is a "Name : amount" line or the "total" line, the receipt has no event and the event cell stays empty
+#Receipt: an optional event line, then the amount lines, in any order. An amount line can be:
+#   "Name : amount"           the amount for one person
+#   "All : amount"            the amount is split evenly between all the people in row 2
+#   "Name, Name : amount"     the amount is split evenly between these people only
+#A person can be on many split lines, but on only one "Name : amount" line. The amounts of a person are added together.
+#If the first line is an amount line or the "total" line, the receipt has no event and the event cell stays empty
 #Each amount goes to the column of that name in row 2. A person who is not on the receipt gets 0.
 #The "total" line is not necessary. The bot ignores it and calculates the total.
 #Returns (row, None) if the receipt is correct, or (None, error message) if not
@@ -152,40 +156,73 @@ def Make_Row(message, names_row, sign):
     if not lines:
         return None, "The receipt is empty."
 
-    first_key = Name_Key(lines[0].rsplit(":", 1)[0]) if ":" in lines[0] else None
-    if first_key in columns or first_key == "total":                            #first line is a person line: no event
-        event = ""
+    first_name = lines[0].rsplit(":", 1)[0] if ":" in lines[0] else None
+    if first_name is not None and (Name_Key(first_name) == "total" or Line_People(first_name, columns, names)[1] is None):
+        event = ""                                                              #first line is an amount line: no event
         person_lines = lines
     else:                                                                       #first line is the event
         event = lines[0]
         person_lines = lines[1:]
 
     amounts = [Decimal(0)] * len(names)
-    found = set()
+    found = set()                                                               #people with a "Name : amount" line
+    amount_lines = 0
     for line in person_lines:
         if ":" not in line:
             return None, 'The line "' + line + '" has no ":". Write each line as Name : amount.'
         name, amount = line.rsplit(":", 1)
         name, amount = name.strip(), amount.strip()
-        key = Name_Key(name)
-        if key == "total":
+        if Name_Key(name) == "total":
             continue
-        if key not in columns:
-            return None, '"' + name + '" is not a name in the sheet. The names are: ' + ", ".join(names)
-        if key in found:
-            return None, '"' + name + '" is on the receipt two times.'
+        people, error = Line_People(name, columns, names)
+        if error:
+            return None, error
         value = Parse_Amount(amount)
         if value is None:
             return None, 'The amount for ' + name + ' is "' + amount + '". Write a number with not more than 2 decimal places, for example 12 or 12.50.'
-        found.add(key)
-        amounts[columns[key]] = value * sign
+        if len(people) == 1 and "," not in name and Name_Key(name) != "all":   #"Name : amount" line
+            if people[0] in found:
+                return None, '"' + name + '" has two "Name : amount" lines on the receipt.'
+            found.add(people[0])
+        for column, share in zip(people, Split_Amount(value, len(people))):
+            amounts[column] += share * sign
+        amount_lines += 1
 
-    if not found:
+    if amount_lines == 0:
         return None, "The receipt has no Name : amount lines."
 
     date = datetime.today().strftime('%d/%m/%Y')
     total = sum(amounts)                                                        #Decimal sum is exact: 0.10 + 0.20 = 0.30
     return [date, event] + [To_Number(a) for a in amounts] + [To_Number(total)], None
+
+
+#Line_People function finds the people of an amount line from the text before the ":"
+#"All" is all the people in row 2 (if nobody in row 2 has the name "All")
+#"Name, Name" is these people. "Name" is one person.
+#Returns (list of column numbers in the order of row 2, None), or (None, error message)
+def Line_People(text, columns, names):
+    if Name_Key(text) == "all" and "all" not in columns:
+        return sorted(columns.values()), None
+    people = []
+    for name in text.split(","):
+        key = Name_Key(name)
+        if key not in columns:
+            return None, '"' + name.strip() + '" is not a name in the sheet. The names are: ' + ", ".join(names)
+        if columns[key] in people:
+            return None, '"' + name.strip() + '" is two times on the line "' + text.strip() + '".'
+        people.append(columns[key])
+    return sorted(people), None
+
+
+#Split_Amount function splits an amount evenly between a number of people
+#The shares are in cents, so they always add up to the amount exactly
+#If the cents do not split evenly, the first people (in the order of row 2) pay 1 cent more
+#Example: 10 between 3 people is 3.34, 3.33, 3.33
+def Split_Amount(value, count):
+    cents = int(value * 100)                                                    #exact, because the amount has not more than 2 decimal places
+    sign = -1 if cents < 0 else 1
+    base, extra = divmod(abs(cents), count)
+    return [Decimal(sign * (base + (1 if i < extra else 0))) / 100 for i in range(count)]
 
 
 #Parse_Amount function converts the amount text into a Decimal

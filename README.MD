@@ -115,7 +115,19 @@ Run the bot in only one place at a time. If two copies use the same token, Teleg
   * A person who is not on the receipt gets 0.
   * The `total` line is not necessary. The bot calculates the total.
   * An amount can have not more than 2 decimal places, for example `12` or `12.50`. Use a dot, not a comma. Do not write a currency sign.
-  * If a name is not in row 2, a name is on the receipt two times, or an amount is not correct, the bot adds nothing and tells you the error.
+  * If a name is not in row 2, a person has two `Name : amount` lines, or an amount is not correct, the bot adds nothing and tells you the error.
+
+  Split a bill evenly:
+  * `All : 60` splits 60 evenly between all the people in row 2.
+  * `Person1, Person2 : 25` splits 25 evenly between these people only.
+  * You can use split lines and `Name : amount` lines on the same receipt. The amounts of a person are added together. Example: everybody shares a 30 bill, and Person3 also had a 4.50 drink:
+    ```
+    Bar
+    All : 30
+    Person3 : 4.50
+    ```
+  * If the cents do not split evenly, the first people in row 2 pay 1 cent more. 10 between 3 people is 3.34, 3.33 and 3.33. The total is always the bill amount.
+  * If somebody in row 2 has the name `All`, `All : amount` is the amount for that person, not a split.
 
 * Googlesheet:
 
