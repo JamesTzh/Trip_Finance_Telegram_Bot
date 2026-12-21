@@ -91,7 +91,7 @@ Run the bot in only one place at a time. If two copies use the same token, Teleg
 <!-- How it works -->
 ## How it works
 
-* Telegram bot sends a menu message when promted with "/start" command
+* Telegram bot sends a menu message when promted with "/start" command. You do not need `/start` before the other commands: each user can send any command at any time.
 
   ![alt text][Menu]
 
@@ -108,7 +108,14 @@ Run the bot in only one place at a time. If two copies use the same token, Teleg
 * /Undo:
     Bot shows the last entry in your tab and asks for confirmation. Send /Yes to delete the row or /No to keep it. If another user adds an entry before you send /Yes, the bot deletes nothing. To remove an older entry, delete its row in googlesheet.
 * /End:
-    Ends session
+    Cancels your current command, for example a `/Deduct` without the receipt.
+
+  Commands that wait for an answer:
+  * `/Deduct` and `/Deposit` wait for the receipt. `/Undo` waits for `/Yes` or `/No`.
+  * Each user has their own commands. If you send `/Deduct` and somebody else sends a message, the bot does not take their message as your receipt.
+  * If you do not answer in 10 minutes, the bot cancels the command and tells you. Change `PENDING_TIMEOUT_MINUTES` in `Trip_Finance_Bot.py` to use another time.
+  * If you send another command before you answer, the bot cancels the first command.
+  * After `/Undo`, any message that is not `/Yes` or `/No` cancels the `/Undo`. Nothing is deleted.
 
 * Receipt example
 

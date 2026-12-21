@@ -78,6 +78,10 @@ NO_SHEET = "Your tab is not in the googlesheet any more. Send /Sheet to choose a
 #states for telegram commands
 MENU, DEDUCT, DEPOSIT, UNDO = range(4)
 
+#/Deduct, /Deposit and /Undo wait for an answer. If the answer does not come in this time, the bot cancels the command.
+#Then a forgotten /Undo cannot make the bot reply to each message of the user.
+PENDING_TIMEOUT_MINUTES = 10
+
 #Rows 1 to 5 of the sheet are the header. Entries start from row 6.
 HEADER_ROWS = 5
 
@@ -97,7 +101,8 @@ async def Deposit_function(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 #sign is -1 for deduct and 1 for deposit
 #The receipt goes to the tab that /Deduct or /Deposit named, even if the user chose another tab after that
 async def Receipt_function(update: Update, context, sign, command) -> int:
-    sheet = Sheet_By_ID(context.user_data.pop("receipt_sheet_id", None))
+    sheet = Sheet_By_ID(context.user_data.get("receipt_sheet_id"))
+    Clear_Pending(context)                                                      #the receipt is the answer, so /Deduct or /Deposit is not pending any more
     if sheet is None:
         await update.message.reply_text(NO_SHEET + "\n\nNothing is added.")
         return MENU
@@ -326,6 +331,40 @@ def Select_Sheet(update: Update, context, sheet):
     return "Tab for " + name + ": " + sheet.title + "\n\n" + Balance_function(sheet)
 
 
+#Pending command functions:
+
+#The keys in user_data of a command that waits for an answer
+#"pending" is the name of the command, for example "/Deduct"
+PENDING_KEYS = ["pending", "receipt_sheet_id", "undo_sheet_id", "undo_row", "undo_values"]
+
+#Clear_Pending function removes the pending command of the user
+#Returns the name of the command that was pending, or None
+def Clear_Pending(context):
+    pending = context.user_data.get("pending")
+    for key in PENDING_KEYS:
+        context.user_data.pop(key, None)
+    return pending
+
+#Menu_Command function makes a command that a user can send at any time, without /start
+#If the user has a pending command (for example /Deduct without the receipt), the new command cancels it
+def Menu_Command(callback):
+    async def run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+        cancelled = Clear_Pending(context)
+        if cancelled:
+            await update.message.reply_text("Your " + cancelled + " is cancelled.")
+        return await callback(update, context)
+    return run
+
+#Timeout function, runs when a user does not answer for PENDING_TIMEOUT_MINUTES
+#It tells the user only if a command was waiting for an answer
+async def Timeout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cancelled = Clear_Pending(context)
+    if cancelled and update.effective_message:
+        await update.effective_message.reply_text(
+            "Your " + cancelled + " is cancelled, because there was no answer for "
+            + str(PENDING_TIMEOUT_MINUTES) + " minutes. Send " + cancelled + " again.")
+
+
 #Access check:
 
 #Block_Others function runs before all other handlers
@@ -360,24 +399,25 @@ async def Start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
                     "/Sheet - Choose the tab (currency)\n\n"
                     "/Excel - Open Excel\n\n"
                     "/Undo - Delete the last entry\n\n"
-                    "/End - End session")
+                    "/End - Cancel the current command")
     return MENU                                                                 #return back to menu state
 
 #Deduct command, when user enters /Deduct, bot will ask for receipt
 async def Deduct(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    return await Ask_Receipt(update, context, DEDUCT)                           #receive receipt from user and go to DEDUCT state
+    return await Ask_Receipt(update, context, DEDUCT, "/Deduct")               #receive receipt from user and go to DEDUCT state
 
 #Deposit command, when user enters /Deposit, bot will ask for receipt
 async def Deposit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    return await Ask_Receipt(update, context, DEPOSIT)                          #receive receipt and go to DEPOSIT state
+    return await Ask_Receipt(update, context, DEPOSIT, "/Deposit")             #receive receipt and go to DEPOSIT state
 
 #Ask_Receipt function, used by Deduct and Deposit
 #It names the tab in the question and keeps the tab, so that the receipt goes to that tab
-async def Ask_Receipt(update: Update, context, state) -> int:
+async def Ask_Receipt(update: Update, context, state, command) -> int:
     sheet = Current_Sheet(context)
     if sheet is None:
         await update.message.reply_text(NO_SHEET)
         return MENU
+    context.user_data["pending"] = command
     context.user_data["receipt_sheet_id"] = sheet.id
     await update.message.reply_text("Please send the receipt for " + sheet.title)
     return state
@@ -443,7 +483,8 @@ async def Undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         return MENU
 
     values = sheet.row_values(row)
-    context.user_data["undo_sheet_id"] = sheet.id                               #keep the tab, the row and its values to check them again before the delete
+    context.user_data["pending"] = "/Undo"
+    context.user_data["undo_sheet_id"] = sheet.id                              #keep the tab, the row and its values to check them again before the delete
     context.user_data["undo_row"] = row
     context.user_data["undo_values"] = values
     await update.message.reply_text(
@@ -455,9 +496,10 @@ async def Undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 #Yes command, deletes the entry that /Undo showed
 async def Undo_Yes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    sheet = Sheet_By_ID(context.user_data.pop("undo_sheet_id", None))
-    row = context.user_data.pop("undo_row", 0)
-    values = context.user_data.pop("undo_values", None)
+    sheet = Sheet_By_ID(context.user_data.get("undo_sheet_id"))
+    row = context.user_data.get("undo_row", 0)
+    values = context.user_data.get("undo_values")
+    Clear_Pending(context)
 
     #Another user can add an entry after /Undo. Delete only if the last entry did not change.
     if sheet is None or row == 0 or Last_Entry_Row(sheet) != row or sheet.row_values(row) != values:
@@ -470,18 +512,18 @@ async def Undo_Yes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 #No command, keeps the entry
 async def Undo_No(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data.pop("undo_sheet_id", None)
-    context.user_data.pop("undo_row", None)
-    context.user_data.pop("undo_values", None)
+    Clear_Pending(context)
     await update.message.reply_text("Nothing is deleted")
     return MENU
 
-#In UNDO state, any other message gets this reply
+#In UNDO state, any other message cancels the /Undo
+#The bot replies one time only, so that it does not reply to each message of the user in a group
 async def Undo_Other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    await update.message.reply_text("Send /Yes to delete or /No to keep")
-    return UNDO
+    Clear_Pending(context)
+    await update.message.reply_text("Your /Undo is cancelled. Nothing is deleted. To delete the entry, send /Undo and then /Yes.")
+    return MENU
 
-#End command, when user enters/ End, bot will reply end
+#End command, when user enters /End, bot cancels the pending command (Menu_Command does this) and ends the conversation
 async def End(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await update.message.reply_text("End")
     return ConversationHandler.END                                              #ends conversation handler
@@ -490,18 +532,26 @@ async def End(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 def main():
     app = Application.builder().token(Telegram_API_Key). build()                #creation of telegram bot
     
+    #The menu commands work in every state, also without /start, so each user can send a command at any time.
+    #A new command cancels a pending /Deduct, /Deposit or /Undo of the same user (see Menu_Command).
+    menu_commands = [CommandHandler(name, Menu_Command(callback)) for name, callback in [
+        ("start", Start), ("Deduct", Deduct), ("Deposit", Deposit), ("Balance", Balance),
+        ("Excel", Excel), ("Undo", Undo), ("Sheet", Sheet), ("End", End)]]
+
+    #Each user has their own conversation in each chat (per_chat and per_user are on by default),
+    #so the receipt of one user never goes to the /Deduct of another user
     conv_handler = ConversationHandler(
-        entry_points=[CommandHandler("start",Start)],                           #telegrambot starts with /start
+        entry_points=menu_commands,                                             #any menu command starts the conversation
         states={
-            MENU: [CommandHandler("start", Start),CommandHandler("Deduct", Deduct), CommandHandler("Deposit", Deposit),     #MENU state, determine which command user input
-                   CommandHandler("Balance", Balance),CommandHandler("Excel", Excel),CommandHandler("Undo", Undo),
-                   CommandHandler("Sheet", Sheet), CommandHandler("End", End)],                                                                           #User send to appropriate state via CommandHandler
-            DEDUCT: [MessageHandler(filters.TEXT,Deduct_function)],                                                         #DEDUCT state, retrieve user's receipt and send to Deduct_function
-            DEPOSIT: [MessageHandler(filters.TEXT,Deposit_function)],                                                       #DEPOSIT function, similar to DEDUCT state
+            MENU: menu_commands,                                                #MENU state, determine which command user input
+            DEDUCT: [MessageHandler(filters.TEXT & ~filters.COMMAND, Deduct_function)],                                     #DEDUCT state, retrieve user's receipt and send to Deduct_function
+            DEPOSIT: [MessageHandler(filters.TEXT & ~filters.COMMAND, Deposit_function)],                                   #DEPOSIT function, similar to DEDUCT state
             UNDO: [CommandHandler("Yes", Undo_Yes), CommandHandler("No", Undo_No),                                          #UNDO state, wait for confirmation before the delete
-                   MessageHandler(filters.TEXT & ~filters.Regex(r"(?i)^/end\b"), Undo_Other)],
+                   MessageHandler(filters.TEXT & ~filters.COMMAND, Undo_Other)],
+            ConversationHandler.TIMEOUT: [TypeHandler(Update, Timeout)],        #runs when the user does not answer in time
         },
-        fallbacks=[CommandHandler("End",End)]                                                                               #END state, quits ConversationHandler
+        fallbacks=menu_commands,                                                #a menu command in DEDUCT, DEPOSIT or UNDO state cancels the pending command and runs
+        conversation_timeout=PENDING_TIMEOUT_MINUTES * 60,
     )
 
     if not ALLOWED_IDS:
