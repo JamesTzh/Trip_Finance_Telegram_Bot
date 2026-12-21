@@ -74,6 +74,12 @@ Do not commit `.env` or the key file. `.gitignore` keeps them out of Git.
 
 To use the bot in a group, send `/setprivacy` to BotFather and select **Disable**. If privacy mode is on, the bot does not get the receipt messages in the group.
 
+To let everybody in a group use the bot, add the group ID to `Allowed_IDs`. If only your user ID is in `Allowed_IDs`, the bot answers only you. To find the group ID, ask somebody else in the group to send `/start`, then look in the log of the bot:
+```sh
+journalctl -u tripbot | grep "not allowed"
+```
+The log shows the ID of each chat that the bot ignored, for example `ID -1001234567890`. Copy the full number, with the minus sign, into `Allowed_IDs`, then restart the bot.
+
 ### Run the bot
 
 ```sh

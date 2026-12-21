@@ -330,11 +330,19 @@ def Select_Sheet(update: Update, context, sheet):
 
 #Block_Others function runs before all other handlers
 #It stops all updates that do not come from an allowed user or an allowed group
+#The first time it stops an update from a chat, it writes the chat ID in the log,
+#so that you can copy the ID into Allowed_IDs (journalctl -u tripbot | grep "not allowed")
+LOGGED_CHATS = set()
+
 async def Block_Others(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
     user = update.effective_user
     if (chat and chat.id in ALLOWED_IDS) or (user and user.id in ALLOWED_IDS):
         return                                                                  #allowed, continue to the other handlers
+    if chat and chat.id not in LOGGED_CHATS:
+        LOGGED_CHATS.add(chat.id)
+        logging.info('Chat not allowed: "%s" (%s), ID %s. To allow it, add %s to Allowed_IDs in .env',
+                     chat.title or chat.full_name, chat.type, chat.id, chat.id)
     raise ApplicationHandlerStop                                                #not allowed, ignore the update
 
 
