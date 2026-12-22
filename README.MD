@@ -74,7 +74,7 @@ Do not commit `.env` or the key file. `.gitignore` keeps them out of Git.
 
 To use the bot in a group, send `/setprivacy` to BotFather and select **Disable**. If privacy mode is on, the bot does not get the receipt messages in the group.
 
-To let everybody in a group use the bot, add the group ID to `Allowed_IDs`. If only your user ID is in `Allowed_IDs`, the bot answers only you. To find the group ID, ask somebody else in the group to send `/start`, then look in the log of the bot:
+To let everybody in a group use the bot, add the group ID to `Allowed_IDs`. If only your user ID is in `Allowed_IDs`, the bot answers only you. To find the group ID, ask somebody else in the group to send `/Menu`, then look in the log of the bot:
 ```sh
 journalctl -u tripbot | grep "not allowed"
 ```
@@ -91,7 +91,7 @@ Run the bot in only one place at a time. If two copies use the same token, Teleg
 <!-- How it works -->
 ## How it works
 
-* Telegram bot sends a menu message when promted with "/start" command. You do not need `/start` before the other commands: each user can send any command at any time.
+* Telegram bot sends a menu message when prompted with the `/Menu` command. You do not need `/Menu` before the other commands: each user can send any command at any time. `/start` also shows the menu, because the Start button of Telegram sends it.
 
   ![alt text][Menu]
 

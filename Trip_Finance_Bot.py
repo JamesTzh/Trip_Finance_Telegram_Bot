@@ -345,7 +345,7 @@ def Clear_Pending(context):
         context.user_data.pop(key, None)
     return pending
 
-#Menu_Command function makes a command that a user can send at any time, without /start
+#Menu_Command function makes a command that a user can send at any time, without /Menu
 #If the user has a pending command (for example /Deduct without the receipt), the new command cancels it
 def Menu_Command(callback):
     async def run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -387,8 +387,9 @@ async def Block_Others(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 #Commands:
 
-#Start command, when user enters "/start", bot will send the menu message
-async def Start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+#Menu command, when user enters /Menu, bot will send the menu message
+#/start does the same, because the Start button of Telegram sends /start
+async def Menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     sheet = Current_Sheet(context)
     await update.message.reply_text(
                     "Tab: " + (sheet.title if sheet else "none, send /Sheet") + "\n\n"
@@ -532,10 +533,10 @@ async def End(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 def main():
     app = Application.builder().token(Telegram_API_Key). build()                #creation of telegram bot
     
-    #The menu commands work in every state, also without /start, so each user can send a command at any time.
+    #The menu commands work in every state, also without /Menu, so each user can send a command at any time.
     #A new command cancels a pending /Deduct, /Deposit or /Undo of the same user (see Menu_Command).
     menu_commands = [CommandHandler(name, Menu_Command(callback)) for name, callback in [
-        ("start", Start), ("Deduct", Deduct), ("Deposit", Deposit), ("Balance", Balance),
+        ("Menu", Menu), ("start", Menu), ("Deduct", Deduct), ("Deposit", Deposit), ("Balance", Balance),
         ("Excel", Excel), ("Undo", Undo), ("Sheet", Sheet), ("End", End)]]
 
     #Each user has their own conversation in each chat (per_chat and per_user are on by default),
